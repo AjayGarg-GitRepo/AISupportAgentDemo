@@ -6,3 +6,4 @@ langchain-google-genai>=4.0
 langchain-pinecone>=0.2
 pinecone>=6.0
 langsmith>=0.4
+PYTHON_VERSION=3.11.11
