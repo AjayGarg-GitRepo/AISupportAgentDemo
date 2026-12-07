@@ -11,7 +11,6 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import traceable
 from langsmith.run_helpers import tracing_context
 
-
 API_TOKEN=os.getenv("DEMO_API_TOKEN","")
 REVIEW_TOKEN=os.getenv("REVIEW_TOKEN","")
 if len(API_TOKEN)<20 or len(REVIEW_TOKEN)<20 or API_TOKEN==REVIEW_TOKEN:raise RuntimeError("Set distinct 20+ character demo/reviewer tokens")
@@ -62,7 +61,7 @@ def ticket(s):
 def knowledge(s):
     if not LIVE_RAG:return {"answer":"Offline knowledge demonstration; human review required.","reason":"offline_demo"}
     try:
-        hits=store.similarity_search_with_score(s["query"],k=3,filter={"tenant":TENANT,"approved":True})
+        hits=traced_pinecone_retrieval(s["query"])
         ids=list(dict.fromkeys(d.metadata["source_id"] for d,score in hits if d.metadata.get("tenant")==TENANT and d.metadata.get("approved") is True and isinstance(d.metadata.get("source_id"),str)))
         return {"answer":"Human knowledge review required.","reason":"uncalibrated_live_relevance" if ids else "no_evidence","sources":ids}
     except Exception:return {"answer":"Knowledge retrieval unavailable.","reason":"retrieval_failure"}
@@ -89,70 +88,24 @@ def build():
     b.add_conditional_edges("approval",next_after,{"create_ticket":"create_ticket","finish":"finish"})
     b.add_edge("create_ticket","finish");b.add_edge("finish",END)
     return b
-# =====================================================
-# LANGSMITH - COMPLETE LANGGRAPH TRACING
-# =====================================================
 
-@traceable(
-    name="AI-Support-LangGraph-Workflow",
-    project_name="support-final-phase9-demo",
-    run_type="chain"
-)
+# Named LangSmith traces; authorization remains in FastAPI endpoints.
+@traceable(name="AI-Support-LangGraph-Workflow", project_name=os.getenv("LANGSMITH_PROJECT", "support-final-phase9-demo"), run_type="chain")
 def traced_graph_invoke(payload, config):
+    return graph.invoke(payload, config=config)
 
-    print(
-        "LANGSMITH DIAGNOSTIC:",
-        "traced_graph_invoke executed"
-    )
+@traceable(name="AI-Support-Human-Approval", project_name=os.getenv("LANGSMITH_PROJECT", "support-final-phase9-demo"), run_type="chain")
+def traced_approval(command, config):
+    return graph.invoke(command, config=config)
 
-    return graph.invoke(
-        payload,
-        config=config
-    )
-@traceable(
-    name="AI-Support-Human-Approval",
-    project_name="support-final-phase9-demo",
-    run_type="chain"
-)
-def traced_approval(resume_command, config):
-
-    return graph.invoke(
-        resume_command,
-        config=config
-    )
-
-@traceable(
-    name="Pinecone-Knowledge-Retrieval",
-    project_name="support-final-phase9-demo",
-    run_type="retriever"
-)
+@traceable(name="Pinecone-Knowledge-Retrieval", project_name=os.getenv("LANGSMITH_PROJECT", "support-final-phase9-demo"), run_type="retriever")
 def traced_pinecone_retrieval(query):
+    return store.similarity_search_with_score(query,k=3,filter={"tenant":TENANT,"approved":True})
 
-    return store.similarity_search_with_score(
-        query,
-        k=3,
-        filter={
-            "tenant": TENANT,
-            "approved": True
-        }
-    )
+@traceable(name="AI-Support-Feedback", project_name=os.getenv("LANGSMITH_PROJECT", "support-final-phase9-demo"), run_type="chain")
+def traced_feedback_processing(route,rating,category):
+    return {"route":route,"rating":rating,"category":category}
 
-@traceable(
-    name="AI-Support-Feedback",
-    project_name="support-final-phase9-demo",
-    run_type="chain"
-)
-def traced_feedback_processing(
-    route,
-    rating,
-    category
-):
-
-    return {
-        "route": route,
-        "rating": rating,
-        "category": category
-    }
 @asynccontextmanager
 async def lifespan(app):
     global store,llm,quote_chain,graph
@@ -196,33 +149,16 @@ class Feedback(BaseModel):
     rating:int=Field(ge=1,le=5)
     category:str
 
-
-@traceable(
-    name="render-langsmith-connectivity-test",
-    project_name="support-final-phase9-demo"
-)
+@traceable(name="render-langsmith-connectivity-test",project_name=os.getenv("LANGSMITH_PROJECT","support-final-phase9-demo"))
 def test_render_tracing():
-    return {
-        "status": "success",
-        "source": "render"
-    }
-
+    return {"status":"success","source":"render"}
 
 @app.get("/diagnostics/langsmith")
-
-def langsmith_diagnostics(
-    x_reviewer_token: str | None = Header(default=None)
-):
-
-    auth(x_reviewer_token, REVIEW_TOKEN)
-
-    with tracing_context(enabled=True):
-        result = test_render_tracing()
-
-    return {
-        "status": "trace_invoked",
-        "result": result
-    }
+def langsmith_diagnostics(x_reviewer_token:str|None=Header(default=None)):
+    auth(x_reviewer_token,REVIEW_TOKEN)
+    with tracing_context(enabled=True,project_name=os.getenv("LANGSMITH_PROJECT","support-final-phase9-demo")):
+        outcome=test_render_tracing()
+    return {"status":"trace_invoked","result":outcome}
 
 def auth(token,expected):
     if not token or not secrets.compare_digest(token,expected):raise HTTPException(401,"Invalid demo token")
@@ -235,98 +171,39 @@ def result(s):return {"route":s.get("route"),"answer":s.get("answer"),"reason":s
 @app.get("/health")
 def health():return {"status":"ok","live_rag":LIVE_RAG,"live_gemini":LIVE_GEMINI,"live_calibrated":False}
 @app.post("/support")
-def support(
-    req: Inquiry,
-    x_demo_token: str | None = Header(default=None)
-):
-    # Validate API token
-    auth(x_demo_token, API_TOKEN)
-
+def support(req:Inquiry,x_demo_token:str|None=Header(default=None)):
+    auth(x_demo_token,API_TOKEN)
     with lock:
-        # Verify customer thread ownership
-        ownership(req.thread_id, req.user_id, True)
-
-        cfg = {
-            "configurable": {
-                "thread_id": req.thread_id
-            }
-        }
-
-        # Prevent requests while human approval is pending
+        ownership(req.thread_id,req.user_id,True)
+        cfg={"configurable":{"thread_id":req.thread_id}}
         if graph.get_state(cfg).next:
-            raise HTTPException(
-                status_code=409,
-                detail="Pending approval"
-            )
-
-        payload = {
-            "user_id": req.user_id,
-            "query": req.query,
-            "request_id": uuid.uuid4().hex
-        }
-
-        # Trace LangGraph execution in LangSmith
-        with tracing_context(
-            enabled=True,
-            project_name="support-final-phase9-demo"
-        ):
-            response = traced_graph_invoke(
-                payload,
-                cfg
-            )
-
+            raise HTTPException(409,"Pending approval")
+        payload={"user_id":req.user_id,"query":req.query,"request_id":uuid.uuid4().hex}
+        with tracing_context(enabled=True,project_name=os.getenv("LANGSMITH_PROJECT","support-final-phase9-demo")):
+            response=traced_graph_invoke(payload,cfg)
         return result(response)
 
 @app.post("/approve")
-def approve(
-    req: Approval,
-    x_reviewer_token: str | None = Header(default=None)
-):
-    # Validate reviewer token
-    auth(x_reviewer_token, REVIEW_TOKEN)
-
+def approve(req:Approval,x_reviewer_token:str|None=Header(default=None)):
+    auth(x_reviewer_token,REVIEW_TOKEN)
     with lock:
-        # Verify thread ownership
-        ownership(req.thread_id, req.user_id)
-
-        cfg = {
-            "configurable": {
-                "thread_id": req.thread_id
-            }
-        }
-
-        # Ensure the workflow is waiting for approval
+        ownership(req.thread_id,req.user_id)
+        cfg={"configurable":{"thread_id":req.thread_id}}
         if "approval" not in graph.get_state(cfg).next:
-            raise HTTPException(
-                status_code=409,
-                detail="No pending approval"
-            )
-
-        # Resume LangGraph with LangSmith tracing
-        with tracing_context(
-            enabled=True,
-            project_name="support-final-phase9-demo"
-        ):
-            response = traced_approval(
-                Command(
-                    resume={"approved": req.approved}
-                ),
-                cfg
-            )
-
+            raise HTTPException(409,"No pending approval")
+        with tracing_context(enabled=True,project_name=os.getenv("LANGSMITH_PROJECT","support-final-phase9-demo")):
+            response=traced_approval(Command(resume={"approved":req.approved}),cfg)
         return result(response)
 
-return result(response)
 @app.post("/feedback")
 def feedback(req:Feedback,x_demo_token:str|None=Header(default=None)):
     auth(x_demo_token,API_TOKEN)
     if req.route not in {"order","ticket","knowledge","escalation"}:raise HTTPException(422,"Invalid route")
     fid=uuid.uuid4().hex
     with conn() as c:c.execute("INSERT INTO feedback VALUES(?,?,?,?)",(fid,req.route,req.rating,req.category))
-    #return {"feedback_id":fid}
-    with tracing_context(enabled=True,project_name="support-final-phase9-demo"):
+    with tracing_context(enabled=True,project_name=os.getenv("LANGSMITH_PROJECT","support-final-phase9-demo")):
         traced_feedback_processing(req.route,req.rating,req.category)
-
+    return {"feedback_id":fid}
 @app.get("/feedback/summary")
 def feedback_summary(x_reviewer_token:str|None=Header(default=None)):
     auth(x_reviewer_token,REVIEW_TOKEN)
@@ -338,9 +215,7 @@ def evaluate_draft(query):
     if not LIVE_RAG or not LIVE_GEMINI:return {"status":"disabled","reason":"live_services_required"}
     if any(x in query.lower() for x in SENSITIVE):return {"status":"rejected","reason":"sensitive_request","customer_deliverable":False}
     try:
-        #hits=store.similarity_search_with_score(query,k=3,filter={"tenant":TENANT,"approved":True})
-        #hits = traced_pinecone_retrieval(query)
-        hits = traced_pinecone_retrieval(s["query"])
+        hits=traced_pinecone_retrieval(query)
         evidence=[{"source_id":d.metadata["source_id"],"text":d.page_content[:1200]} for d,score in hits if d.metadata.get("tenant")==TENANT and d.metadata.get("approved") is True and isinstance(d.metadata.get("source_id"),str)]
         if not evidence:return {"status":"review_required","reason":"no_evidence","customer_deliverable":False}
         out=quote_chain.invoke({"query":query,"evidence":json.dumps(evidence)})
