@@ -100,6 +100,11 @@ def build():
 )
 def traced_graph_invoke(payload, config):
 
+    print(
+        "LANGSMITH DIAGNOSTIC:",
+        "traced_graph_invoke executed"
+    )
+
     return graph.invoke(
         payload,
         config=config
@@ -230,14 +235,54 @@ def result(s):return {"route":s.get("route"),"answer":s.get("answer"),"reason":s
 @app.get("/health")
 def health():return {"status":"ok","live_rag":LIVE_RAG,"live_gemini":LIVE_GEMINI,"live_calibrated":False}
 @app.post("/support")
-def support(req:Inquiry,x_demo_token:str|None=Header(default=None)):
-    auth(x_demo_token,API_TOKEN)
+def support(
+    req: Inquiry,
+    x_demo_token: str | None = Header(default=None)
+):
+
+    # Validate customer demo token
+    auth(x_demo_token, API_TOKEN)
+
     with lock:
-        ownership(req.thread_id,req.user_id,True)
-        cfg={"configurable":{"thread_id":req.thread_id}}
-        if graph.get_state(cfg).next:raise HTTPException(409,"Pending approval")
-        #return result(graph.invoke({"user_id":req.user_id,"query":req.query,"request_id":uuid.uuid4().hex},config=cfg))
-        return result(traced_graph_invoke({"user_id": req.user_id,"query": req.query,"request_id": uuid.uuid4().hex},cfg))
+
+        # Verify thread ownership
+        ownership(
+            req.thread_id,
+            req.user_id,
+            True
+        )
+
+        cfg = {
+            "configurable": {
+                "thread_id": req.thread_id
+            }
+        }
+
+        # Prevent new requests during pending approval
+        if graph.get_state(cfg).next:
+            raise HTTPException(
+                409,
+                "Pending approval"
+            )
+
+        payload = {
+            "user_id": req.user_id,
+            "query": req.query,
+            "request_id": uuid.uuid4().hex
+        }
+
+        # Explicit LangSmith tracing
+        with tracing_context(
+            enabled=True,
+            project_name="support-final-phase9-demo"
+        ):
+
+            response = traced_graph_invoke(
+                payload,
+                cfg
+            )
+
+        return result(response)
 @app.post("/approve")
 def approve(req:Approval,x_reviewer_token:str|None=Header(default=None)):
     auth(x_reviewer_token,REVIEW_TOKEN)
@@ -246,14 +291,21 @@ def approve(req:Approval,x_reviewer_token:str|None=Header(default=None)):
         cfg={"configurable":{"thread_id":req.thread_id}}
         if "approval" not in graph.get_state(cfg).next:raise HTTPException(409,"No pending approval")
         #return result(graph.invoke(Command(resume={"approved":req.approved}),config=cfg))
-        return result(traced_approval(Command(resume={"approved": req.approved}),cfg))
+        #return result(traced_approval(Command(resume={"approved": req.approved}),cfg))
+        with tracing_context(enabled=True,project_name="support-final-phase9-demo"):
+            response = traced_approval(Command(resume={"approved": req.approved}),cfg)
+
+return result(response)
 @app.post("/feedback")
 def feedback(req:Feedback,x_demo_token:str|None=Header(default=None)):
     auth(x_demo_token,API_TOKEN)
     if req.route not in {"order","ticket","knowledge","escalation"}:raise HTTPException(422,"Invalid route")
     fid=uuid.uuid4().hex
     with conn() as c:c.execute("INSERT INTO feedback VALUES(?,?,?,?)",(fid,req.route,req.rating,req.category))
-    return {"feedback_id":fid}
+    #return {"feedback_id":fid}
+    with tracing_context(enabled=True,project_name="support-final-phase9-demo"):
+        traced_feedback_processing(req.route,req.rating,req.category)
+
 @app.get("/feedback/summary")
 def feedback_summary(x_reviewer_token:str|None=Header(default=None)):
     auth(x_reviewer_token,REVIEW_TOKEN)
@@ -266,7 +318,8 @@ def evaluate_draft(query):
     if any(x in query.lower() for x in SENSITIVE):return {"status":"rejected","reason":"sensitive_request","customer_deliverable":False}
     try:
         #hits=store.similarity_search_with_score(query,k=3,filter={"tenant":TENANT,"approved":True})
-        hits = traced_pinecone_retrieval(query)
+        #hits = traced_pinecone_retrieval(query)
+        hits = traced_pinecone_retrieval(s["query"])
         evidence=[{"source_id":d.metadata["source_id"],"text":d.page_content[:1200]} for d,score in hits if d.metadata.get("tenant")==TENANT and d.metadata.get("approved") is True and isinstance(d.metadata.get("source_id"),str)]
         if not evidence:return {"status":"review_required","reason":"no_evidence","customer_deliverable":False}
         out=quote_chain.invoke({"query":query,"evidence":json.dumps(evidence)})
