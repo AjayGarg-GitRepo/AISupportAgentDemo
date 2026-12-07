@@ -235,22 +235,17 @@ def result(s):return {"route":s.get("route"),"answer":s.get("answer"),"reason":s
 @app.get("/health")
 def health():return {"status":"ok","live_rag":LIVE_RAG,"live_gemini":LIVE_GEMINI,"live_calibrated":False}
 @app.post("/support")
+@app.post("/support")
 def support(
     req: Inquiry,
     x_demo_token: str | None = Header(default=None)
 ):
-
-    # Validate customer demo token
+    # Validate API token
     auth(x_demo_token, API_TOKEN)
 
     with lock:
-
-        # Verify thread ownership
-        ownership(
-            req.thread_id,
-            req.user_id,
-            True
-        )
+        # Verify customer thread ownership
+        ownership(req.thread_id, req.user_id, True)
 
         cfg = {
             "configurable": {
@@ -258,11 +253,11 @@ def support(
             }
         }
 
-        # Prevent new requests during pending approval
+        # Prevent requests while human approval is pending
         if graph.get_state(cfg).next:
             raise HTTPException(
-                409,
-                "Pending approval"
+                status_code=409,
+                detail="Pending approval"
             )
 
         payload = {
@@ -271,18 +266,18 @@ def support(
             "request_id": uuid.uuid4().hex
         }
 
-        # Explicit LangSmith tracing
+        # Trace LangGraph execution in LangSmith
         with tracing_context(
             enabled=True,
             project_name="support-final-phase9-demo"
         ):
-
             response = traced_graph_invoke(
                 payload,
                 cfg
             )
 
         return result(response)
+
 @app.post("/approve")
 def approve(req:Approval,x_reviewer_token:str|None=Header(default=None)):
     auth(x_reviewer_token,REVIEW_TOKEN)
