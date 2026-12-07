@@ -9,6 +9,8 @@ from langgraph.graph import StateGraph,START,END
 from langgraph.types import interrupt,Command
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import traceable
+from langsmith.run_helpers import tracing_context
+
 
 API_TOKEN=os.getenv("DEMO_API_TOKEN","")
 REVIEW_TOKEN=os.getenv("REVIEW_TOKEN","")
@@ -188,6 +190,34 @@ class Feedback(BaseModel):
     route:str
     rating:int=Field(ge=1,le=5)
     category:str
+
+
+@traceable(
+    name="render-langsmith-connectivity-test",
+    project_name="support-final-phase9-demo"
+)
+def test_render_tracing():
+    return {
+        "status": "success",
+        "source": "render"
+    }
+
+
+@app.get("/diagnostics/langsmith")
+
+def langsmith_diagnostics(
+    x_reviewer_token: str | None = Header(default=None)
+):
+
+    auth(x_reviewer_token, REVIEW_TOKEN)
+
+    with tracing_context(enabled=True):
+        result = test_render_tracing()
+
+    return {
+        "status": "trace_invoked",
+        "result": result
+    }
 
 def auth(token,expected):
     if not token or not secrets.compare_digest(token,expected):raise HTTPException(401,"Invalid demo token")
