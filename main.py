@@ -235,7 +235,6 @@ def result(s):return {"route":s.get("route"),"answer":s.get("answer"),"reason":s
 @app.get("/health")
 def health():return {"status":"ok","live_rag":LIVE_RAG,"live_gemini":LIVE_GEMINI,"live_calibrated":False}
 @app.post("/support")
-@app.post("/support")
 def support(
     req: Inquiry,
     x_demo_token: str | None = Header(default=None)
@@ -279,16 +278,43 @@ def support(
         return result(response)
 
 @app.post("/approve")
-def approve(req:Approval,x_reviewer_token:str|None=Header(default=None)):
-    auth(x_reviewer_token,REVIEW_TOKEN)
+def approve(
+    req: Approval,
+    x_reviewer_token: str | None = Header(default=None)
+):
+    # Validate reviewer token
+    auth(x_reviewer_token, REVIEW_TOKEN)
+
     with lock:
-        ownership(req.thread_id,req.user_id)
-        cfg={"configurable":{"thread_id":req.thread_id}}
-        if "approval" not in graph.get_state(cfg).next:raise HTTPException(409,"No pending approval")
-        #return result(graph.invoke(Command(resume={"approved":req.approved}),config=cfg))
-        #return result(traced_approval(Command(resume={"approved": req.approved}),cfg))
-        with tracing_context(enabled=True,project_name="support-final-phase9-demo"):
-            response = traced_approval(Command(resume={"approved": req.approved}),cfg)
+        # Verify thread ownership
+        ownership(req.thread_id, req.user_id)
+
+        cfg = {
+            "configurable": {
+                "thread_id": req.thread_id
+            }
+        }
+
+        # Ensure the workflow is waiting for approval
+        if "approval" not in graph.get_state(cfg).next:
+            raise HTTPException(
+                status_code=409,
+                detail="No pending approval"
+            )
+
+        # Resume LangGraph with LangSmith tracing
+        with tracing_context(
+            enabled=True,
+            project_name="support-final-phase9-demo"
+        ):
+            response = traced_approval(
+                Command(
+                    resume={"approved": req.approved}
+                ),
+                cfg
+            )
+
+        return result(response)
 
 return result(response)
 @app.post("/feedback")
