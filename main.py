@@ -8,6 +8,7 @@ from pydantic import BaseModel,Field
 from langgraph.graph import StateGraph,START,END
 from langgraph.types import interrupt,Command
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langsmith import traceable
 
 API_TOKEN=os.getenv("DEMO_API_TOKEN","")
 REVIEW_TOKEN=os.getenv("REVIEW_TOKEN","")
@@ -86,7 +87,65 @@ def build():
     b.add_conditional_edges("approval",next_after,{"create_ticket":"create_ticket","finish":"finish"})
     b.add_edge("create_ticket","finish");b.add_edge("finish",END)
     return b
+# =====================================================
+# LANGSMITH - COMPLETE LANGGRAPH TRACING
+# =====================================================
 
+@traceable(
+    name="AI-Support-LangGraph-Workflow",
+    project_name="support-final-phase9-demo",
+    run_type="chain"
+)
+def traced_graph_invoke(payload, config):
+
+    return graph.invoke(
+        payload,
+        config=config
+    )
+@traceable(
+    name="AI-Support-Human-Approval",
+    project_name="support-final-phase9-demo",
+    run_type="chain"
+)
+def traced_approval(resume_command, config):
+
+    return graph.invoke(
+        resume_command,
+        config=config
+    )
+
+@traceable(
+    name="Pinecone-Knowledge-Retrieval",
+    project_name="support-final-phase9-demo",
+    run_type="retriever"
+)
+def traced_pinecone_retrieval(query):
+
+    return store.similarity_search_with_score(
+        query,
+        k=3,
+        filter={
+            "tenant": TENANT,
+            "approved": True
+        }
+    )
+
+@traceable(
+    name="AI-Support-Feedback",
+    project_name="support-final-phase9-demo",
+    run_type="chain"
+)
+def traced_feedback_processing(
+    route,
+    rating,
+    category
+):
+
+    return {
+        "route": route,
+        "rating": rating,
+        "category": category
+    }
 @asynccontextmanager
 async def lifespan(app):
     global store,llm,quote_chain,graph
@@ -147,7 +206,8 @@ def support(req:Inquiry,x_demo_token:str|None=Header(default=None)):
         ownership(req.thread_id,req.user_id,True)
         cfg={"configurable":{"thread_id":req.thread_id}}
         if graph.get_state(cfg).next:raise HTTPException(409,"Pending approval")
-        return result(graph.invoke({"user_id":req.user_id,"query":req.query,"request_id":uuid.uuid4().hex},config=cfg))
+        #return result(graph.invoke({"user_id":req.user_id,"query":req.query,"request_id":uuid.uuid4().hex},config=cfg))
+        return result(traced_graph_invoke({"user_id": req.user_id,"query": req.query,"request_id": uuid.uuid4().hex},cfg))
 @app.post("/approve")
 def approve(req:Approval,x_reviewer_token:str|None=Header(default=None)):
     auth(x_reviewer_token,REVIEW_TOKEN)
@@ -155,7 +215,8 @@ def approve(req:Approval,x_reviewer_token:str|None=Header(default=None)):
         ownership(req.thread_id,req.user_id)
         cfg={"configurable":{"thread_id":req.thread_id}}
         if "approval" not in graph.get_state(cfg).next:raise HTTPException(409,"No pending approval")
-        return result(graph.invoke(Command(resume={"approved":req.approved}),config=cfg))
+        #return result(graph.invoke(Command(resume={"approved":req.approved}),config=cfg))
+        return result(traced_approval(Command(resume={"approved": req.approved}),cfg))
 @app.post("/feedback")
 def feedback(req:Feedback,x_demo_token:str|None=Header(default=None)):
     auth(x_demo_token,API_TOKEN)
@@ -174,7 +235,8 @@ def evaluate_draft(query):
     if not LIVE_RAG or not LIVE_GEMINI:return {"status":"disabled","reason":"live_services_required"}
     if any(x in query.lower() for x in SENSITIVE):return {"status":"rejected","reason":"sensitive_request","customer_deliverable":False}
     try:
-        hits=store.similarity_search_with_score(query,k=3,filter={"tenant":TENANT,"approved":True})
+        #hits=store.similarity_search_with_score(query,k=3,filter={"tenant":TENANT,"approved":True})
+        hits = traced_pinecone_retrieval(query)
         evidence=[{"source_id":d.metadata["source_id"],"text":d.page_content[:1200]} for d,score in hits if d.metadata.get("tenant")==TENANT and d.metadata.get("approved") is True and isinstance(d.metadata.get("source_id"),str)]
         if not evidence:return {"status":"review_required","reason":"no_evidence","customer_deliverable":False}
         out=quote_chain.invoke({"query":query,"evidence":json.dumps(evidence)})
